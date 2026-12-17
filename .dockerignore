@@ -1,6 +1,10 @@
+.git
 .env
 output
 input
-.git
-
 reports/node_modules
+**/__pycache__
+*.pyc
+.venv
+*.sqlite3*
+README.md

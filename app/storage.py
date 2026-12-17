@@ -5,7 +5,6 @@ import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 
 def connect(output):
@@ -113,7 +112,17 @@ def save(db, record, batch_id, *, json_path=None):
         errors.append(record["error"])
     errors = list(dict.fromkeys(errors))
     scan_id = record["scan_id"]
-    payload = json.dumps(record, ensure_ascii=False)
+    db_record = record
+    raw_zap = record.get("raw_zap")
+    if isinstance(raw_zap, dict) and isinstance(raw_zap.get("response"), dict) and "body_base64" in raw_zap["response"]:
+        db_record = {
+            **record,
+            "raw_zap": {
+                **raw_zap,
+                "response": {k: v for k, v in raw_zap["response"].items() if k != "body_base64"},
+            },
+        }
+    payload = json.dumps(db_record, ensure_ascii=False)
     with db:
         db.execute("""
             INSERT INTO scans (scan_id, batch_id, url, created_at, status,
@@ -175,35 +184,3 @@ def register_report(db, output, scan_id, pdf):
         """, (path, scan_id))
         if result.rowcount != 1:
             raise ValueError("No finished scan in the database for this PDF")
-
-
-def publish_index(db, output):
-    # SQLite WAL is local to WSL. Publish a compact, immutable file for Windows readers.
-    destination = Path(output) / "raporty.sqlite3"
-    with TemporaryDirectory(prefix=".raporty-", dir=destination.parent) as temporary:
-        snapshot = Path(temporary) / destination.name
-        with db:
-            # Keep both tables on the same revision and serialize concurrent publishers.
-            db.execute("BEGIN IMMEDIATE")
-            with closing(sqlite3.connect(snapshot)) as index, index:
-                index.execute("""
-                    CREATE TABLE raporty (
-                        scan_id TEXT PRIMARY KEY, gmina TEXT, url TEXT, created_at TEXT,
-                        status TEXT, sciezka_pdf TEXT, sciezka_json TEXT, wysokie INTEGER,
-                        srednie INTEGER, niskie INTEGER, informacyjne INTEGER, liczba_alertow INTEGER
-                    )
-                """)
-                index.execute("""
-                    CREATE TABLE zagrozenia_wg_rodzaju (
-                        scan_id TEXT, gmina TEXT, url TEXT, sciezka_pdf TEXT, regula TEXT,
-                        rodzaj TEXT, waznosc TEXT, liczba INTEGER
-                    )
-                """)
-                for name, placeholders in (
-                    ("raporty", "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"),
-                    ("zagrozenia_wg_rodzaju", "?, ?, ?, ?, ?, ?, ?, ?"),
-                ):
-                    index.executemany(f"INSERT INTO {name} VALUES ({placeholders})",
-                                      db.execute(f"SELECT * FROM {name}"))
-            snapshot.chmod(0o600)
-            snapshot.replace(destination)

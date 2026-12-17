@@ -13,7 +13,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.storage import connect, publish_index, save
+from app.storage import connect, save
 from app.config import Settings, EGRESS_PROXY_URL
 from app.cve import CveIntelligence
 from app.egress_policy import verify_egress_proxy
@@ -29,8 +29,7 @@ def now():
 def write_json(path, value):
     temporary = path.with_suffix(".tmp")
     with temporary.open("w", encoding="utf-8") as stream:
-        json.dump(value, stream, ensure_ascii=False, indent=2,
-                  default=lambda item: item.model_dump(mode="json"))
+        json.dump(value, stream, ensure_ascii=False, indent=2)
         stream.flush()
         os.fsync(stream.fileno())
     temporary.replace(path)
@@ -69,7 +68,7 @@ async def run(args):
                 "input_hash": digest, "targets": rows,
             })
         print(f"Batch: {batch}", flush=True)
-        settings = Settings.from_env(require_api_token=False)
+        settings = Settings.from_env()
         zap = ZapClient(settings)
         intelligence = CveIntelligence(settings.cve_cache_path,
             proxy_url=EGRESS_PROXY_URL, api_key=settings.nvd_api_key,
@@ -105,9 +104,7 @@ async def run(args):
                     result = await run_audit(normalized, zap, intelligence,
                         dns_addresses=addresses,
                         enable_projectdiscovery_httpx=settings.enable_projectdiscovery_httpx,
-                        enable_bounded_http_fingerprint=settings.enable_bounded_http_fingerprint,
-                        fingerprint_tool_timeout_seconds=settings.fingerprint_tool_timeout_seconds,
-                        max_response_bytes=settings.max_response_bytes)
+                        fingerprint_tool_timeout_seconds=settings.fingerprint_tool_timeout_seconds)
                     record.update(asdict(result))
                     record["status"] = "completed"
                 except Exception as exc:
@@ -120,15 +117,12 @@ async def run(args):
                     record["finished_at"] = now()
                     record["duration_seconds"] = round(time.monotonic() - started, 3)
                     write_json(path, record)
-                    save(database, json.loads(path.read_text()), batch.name)
+                    save(database, record, batch.name)
                 print(f"[{index}/{len(rows)}] {record['status']} {url}", flush=True)
         finally:
             await intelligence.close()
             await zap.close()
-            try:
-                publish_index(database, args.output)
-            finally:
-                database.close()
+            database.close()
         return 1 if failures else 0
 
 

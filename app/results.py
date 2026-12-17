@@ -1,7 +1,7 @@
 """List and filter saved scan results without making network requests."""
 import argparse
 import json
-from app.storage import connect, import_results, publish_index, register_report
+from app.storage import connect, import_results, register_report
 
 
 def main():
@@ -9,7 +9,6 @@ def main():
     parser.add_argument("--output", default="/output")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--import-json", action="store_true")
-    action.add_argument("--refresh-index", action="store_true", help="Publish the PyCharm database")
     action.add_argument("--register-report", nargs=2, metavar=("SCAN_ID", "PDF"))
     parser.add_argument("--url", help="URL substring")
     parser.add_argument("--status", choices=["running", "completed", "failed"])
@@ -31,9 +30,6 @@ def main():
             import_results(db, args.output)
         if args.register_report:
             register_report(db, args.output, *args.register_report)
-        if args.import_json or args.register_report or args.refresh_index:
-            publish_index(db, args.output)
-        if args.register_report or args.refresh_index:
             return
         clauses, values = [], []
         if not args.history:

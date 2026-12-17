@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ipaddress
-import json
 import os
 import re
 from dataclasses import dataclass
@@ -60,43 +59,6 @@ def _bounded_int(name: str, default: int, maximum: int) -> int:
     return value
 
 
-def _api_client_tokens(api_token: str) -> dict[str, str]:
-    raw = os.environ.get("API_CLIENT_TOKENS", "").strip()
-    if not raw:
-        return {}
-    try:
-        values = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError("API_CLIENT_TOKENS must be a JSON object") from exc
-    if not isinstance(values, dict):
-        raise RuntimeError("API_CLIENT_TOKENS must be a JSON object")
-    result: dict[str, str] = {}
-    seen = {api_token} if api_token else set()
-    for principal, token in values.items():
-        if (
-            not isinstance(principal, str)
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", principal)
-            or principal == "default"
-            or not isinstance(token, str)
-            or len(token) < 32
-            or token in seen
-        ):
-            raise RuntimeError("API_CLIENT_TOKENS contains an invalid principal or token")
-        result[principal] = token
-        seen.add(token)
-    return result
-
-
-def _trusted_proxy_networks() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
-    raw = os.environ.get("TRUSTED_PROXY_CIDRS", "").strip()
-    if not raw:
-        return ()
-    try:
-        return tuple(ipaddress.ip_network(item.strip(), strict=False) for item in raw.split(",") if item.strip())
-    except ValueError as exc:
-        raise RuntimeError("TRUSTED_PROXY_CIDRS must contain comma-separated CIDRs") from exc
-
-
 def _egress_proxy_url() -> str:
     value = os.environ.get("EGRESS_PROXY_URL", EGRESS_PROXY_URL).strip()
     try:
@@ -131,8 +93,6 @@ def _boolean(name: str, default: bool) -> bool:
 
 @dataclass(frozen=True)
 class Settings:
-    api_token: str
-    api_client_tokens: dict[str, str]
     zap_api_key: str
     zap_api_url: str
     zap_proxy_url: str
@@ -140,29 +100,20 @@ class Settings:
     passive_scan_timeout_seconds: int
     dns_timeout_seconds: int
     max_response_bytes: int
-    max_request_body_bytes: int
-    queue_size: int
-    requests_per_minute: int
-    scan_starts_per_minute: int
-    trusted_proxy_networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
     nvd_api_key: str | None
     cve_cache_path: str
     github_token: str | None
     enable_projectdiscovery_httpx: bool
-    enable_bounded_http_fingerprint: bool
     fingerprint_tool_timeout_seconds: int
 
     @classmethod
-    def from_env(cls, *, require_api_token: bool = True) -> "Settings":
-        api_token = _required("API_BEARER_TOKEN", 32) if require_api_token else os.environ.get("API_BEARER_TOKEN", "").strip()
+    def from_env(cls) -> "Settings":
         zap_api_key = _required("ZAP_API_KEY", 32)
         _egress_proxy_url()
         if os.environ.get("ZAP_EGRESS_ISOLATION", "").strip().lower() != "proxy_only":
             raise RuntimeError("ZAP_EGRESS_ISOLATION=proxy_only is required; run with the isolated Docker Compose network")
 
         return cls(
-            api_token=api_token,
-            api_client_tokens=_api_client_tokens(api_token),
             zap_api_key=zap_api_key,
             zap_api_url=os.environ.get("ZAP_API_URL", "http://127.0.0.1:8080").rstrip("/"),
             zap_proxy_url=os.environ.get("ZAP_PROXY_URL", "http://127.0.0.1:8080").rstrip("/"),
@@ -170,16 +121,10 @@ class Settings:
             passive_scan_timeout_seconds=_bounded_int("PASSIVE_SCAN_TIMEOUT_SECONDS", 45, 300),
             dns_timeout_seconds=_bounded_int("DNS_TIMEOUT_SECONDS", 5, 30),
             max_response_bytes=_bounded_int("MAX_RESPONSE_BYTES", 2_000_000, 8_388_608),
-            max_request_body_bytes=_bounded_int("MAX_REQUEST_BODY_BYTES", 16_384, 1_048_576),
-            queue_size=_bounded_int("MAX_QUEUED_SCANS", 20, 100),
-            requests_per_minute=_bounded_int("REQUESTS_PER_MINUTE", 60, 10_000),
-            scan_starts_per_minute=_bounded_int("SCAN_STARTS_PER_MINUTE", 5, 1_000),
-            trusted_proxy_networks=_trusted_proxy_networks(),
             nvd_api_key=os.environ.get("NVD_API_KEY", "").strip() or None,
             cve_cache_path=os.environ.get("CVE_CACHE_PATH", "/var/lib/scanner/cve-cache.sqlite3"),
             github_token=os.environ.get("GITHUB_TOKEN", "").strip() or None,
             enable_projectdiscovery_httpx=_boolean("ENABLE_PROJECTDISCOVERY_HTTPX", True),
-            enable_bounded_http_fingerprint=_boolean("ENABLE_BOUNDED_HTTP_FINGERPRINT", True),
             fingerprint_tool_timeout_seconds=_bounded_int("FINGERPRINT_TOOL_TIMEOUT_SECONDS", 15, 60),
         )
     

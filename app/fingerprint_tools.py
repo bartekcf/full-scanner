@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import logging
 import os
@@ -11,12 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-import httpx
-
-from app.technology import fingerprint_response
-
 PROJECTDISCOVERY_HTTPX_VERSION = "1.12.0"
-BOUNDED_HTTP_FINGERPRINT_VERSION = "built-in"
 _MAX_TIMEOUT_SECONDS = 60.0
 _MAX_OUTPUT_BYTES = 1_000_000
 _TERMINATE_GRACE_SECONDS = 1.0
@@ -174,63 +168,3 @@ async def run_projectdiscovery_httpx(url: str, proxy_url: str, timeout_seconds: 
         "-u", url,
     ]
     return await _run("pd-httpx", arguments, timeout_seconds, PROJECTDISCOVERY_HTTPX_VERSION, _pd_httpx_observations)
-
-
-async def run_bounded_http_fingerprint(
-    url: str,
-    proxy_url: str,
-    timeout_seconds: float,
-    max_response_bytes: int,
-) -> ToolRun:
-    if _proxy_parts(proxy_url) is None:
-        return ToolRun([], BOUNDED_HTTP_FINGERPRINT_VERSION, "proxy_required", normalized=True)
-    if max_response_bytes < 1:
-        return ToolRun([], BOUNDED_HTTP_FINGERPRINT_VERSION, "tool_failed", normalized=True)
-
-    timeout = min(max(float(timeout_seconds), 0.1), _MAX_TIMEOUT_SECONDS)
-    try:
-        async with asyncio.timeout(timeout):
-            async with httpx.AsyncClient(
-                proxy=proxy_url,
-                timeout=httpx.Timeout(timeout, connect=min(timeout, 8.0)),
-                follow_redirects=False,
-                verify=True,
-                trust_env=False,
-                headers={
-                    "User-Agent": "PassiveSecurityScanner/1.0",
-                    "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.1",
-                    "Accept-Encoding": "identity",
-                },
-            ) as client:
-                async with client.stream("GET", url) as response:
-                    body = bytearray()
-                    error: str | None = None
-                    encoding = response.headers.get("content-encoding", "identity").strip().lower()
-                    content_length = response.headers.get("content-length")
-                    declared_length: int | None = None
-                    if encoding not in {"", "identity"}:
-                        error = "content_encoding_unsupported"
-                    elif content_length is not None:
-                        try:
-                            declared_length = int(content_length)
-                        except ValueError:
-                            error = "tool_failed"
-                        if declared_length is not None and declared_length < 0:
-                            error = "tool_failed"
-                        elif declared_length is not None and declared_length > max_response_bytes:
-                            error = "response_size_limit"
-                    if error is None:
-                        async for chunk in response.aiter_raw():
-                            remaining = max_response_bytes - len(body)
-                            if len(chunk) > remaining:
-                                body.extend(chunk[:remaining])
-                                error = "response_size_limit"
-                                break
-                            body.extend(chunk)
-                    observations = fingerprint_response(response.headers, bytes(body))
-                    return ToolRun(observations, BOUNDED_HTTP_FINGERPRINT_VERSION, error, normalized=True, raw={"status": response.status_code, "headers": dict(response.headers), "body_base64": base64.b64encode(body).decode(), "capture_limit_bytes": max_response_bytes})
-    except (asyncio.TimeoutError, httpx.TimeoutException):
-        return ToolRun([], BOUNDED_HTTP_FINGERPRINT_VERSION, "tool_timeout", normalized=True)
-    except httpx.HTTPError as exc:
-        logger.warning("Bounded HTTP fingerprint failed (%s)", type(exc).__name__)
-        return ToolRun([], BOUNDED_HTTP_FINGERPRINT_VERSION, "tool_failed", normalized=True)

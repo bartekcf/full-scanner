@@ -15,7 +15,18 @@ import httpx
 
 from app.config import Settings
 from app.technology import fingerprint_response, inspect_http_headers
-from app.models import Finding
+
+
+@dataclass(frozen=True)
+class Finding:
+    id: str
+    title: str
+    severity: str
+    confidence: str
+    description: str
+    evidence: str
+    recommendation: str
+    url: str
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +76,7 @@ class ZapClient:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._api: httpx.AsyncClient | None = None
+        self._target_client: httpx.AsyncClient | None = None
         self.zap_version = "unknown"
         self.raw: dict[str, Any] = {}
 
@@ -74,6 +86,18 @@ class ZapClient:
             timeout=httpx.Timeout(6.0, connect=3.0),
             trust_env=False,
             headers={"X-ZAP-API-Key": self.settings.zap_api_key},
+        )
+        self._target_client = httpx.AsyncClient(
+            proxy=self.settings.zap_proxy_url,
+            timeout=httpx.Timeout(float(self.settings.target_timeout_seconds), connect=8.0),
+            follow_redirects=False,
+            verify=False,
+            trust_env=False,
+            headers={
+                "User-Agent": "PassiveSecurityScanner/1.0",
+                "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.1",
+                "Accept-Encoding": "identity",
+            },
         )
         try:
             await self._request_api(
@@ -85,6 +109,14 @@ class ZapClient:
             await self._request_api("network", "action", "setHttpProxyEnabled", {"enabled": "true"})
             if not await self._egress_proxy_ready():
                 raise ZapError()
+            await self._request_api("pscan", "action", "setEnabled", {"enabled": "true"})
+            await self._request_api("pscan", "action", "enableAllScanners")
+            await self._request_api(
+                "pscan",
+                "action",
+                "setMaxBodySizeInBytes",
+                {"maxSize": str(self.settings.max_response_bytes)},
+            )
             version_payload = await self._request_api("core", "view", "version")
             self.zap_version = str(version_payload.get("version") or "unknown")
         except Exception:
@@ -92,6 +124,9 @@ class ZapClient:
             raise
 
     async def close(self) -> None:
+        if self._target_client is not None:
+            await self._target_client.aclose()
+            self._target_client = None
         if self._api is not None:
             await self._api.aclose()
             self._api = None
@@ -133,14 +168,6 @@ class ZapClient:
     async def scan(self, url: str, dns_addresses: list[str]) -> ScanOutcome:
         await self._wait_for_passive_scan()
         await self._request_api("core", "action", "newSession", {"name": "passive-scanner", "overwrite": "true"})
-        await self._request_api("pscan", "action", "setEnabled", {"enabled": "true"})
-        await self._request_api("pscan", "action", "enableAllScanners")
-        await self._request_api(
-            "pscan",
-            "action",
-            "setMaxBodySizeInBytes",
-            {"maxSize": str(self.settings.max_response_bytes)},
-        )
         redirects: list[dict[str, Any]] = []
         self.raw["redirects"] = redirects
         visited = {url}
@@ -207,40 +234,29 @@ class ZapClient:
         )
 
     async def _fetch_target_once(self, url: str) -> TargetObservation:
-        timeout = httpx.Timeout(float(self.settings.target_timeout_seconds), connect=8.0)
+        if self._target_client is None:
+            raise ZapError()
         try:
             async with asyncio.timeout(self.settings.target_timeout_seconds):
-                async with httpx.AsyncClient(
-                    proxy=self.settings.zap_proxy_url,
-                    timeout=timeout,
-                    follow_redirects=False,
-                    verify=False,
-                    trust_env=False,
-                    headers={
-                        "User-Agent": "PassiveSecurityScanner/1.0",
-                        "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.1",
-                        "Accept-Encoding": "identity",
-                    },
-                ) as client:
-                    async with client.stream("GET", url) as response:
-                        body = bytearray()
-                        content_length = response.headers.get("content-length")
-                        try:
-                            oversized = content_length is not None and int(content_length) > self.settings.max_response_bytes
-                        except ValueError:
-                            raise TargetUnavailable()
-                        if not oversized:
-                            async for chunk in response.aiter_raw():
-                                remaining = self.settings.max_response_bytes - len(body)
-                                if len(chunk) > remaining:
-                                    body.extend(chunk[:remaining])
-                                    break
-                                body.extend(chunk)
-                        return TargetObservation(
-                            status_code=response.status_code,
-                            headers=dict(response.headers),
-                            body=bytes(body),
-                        )
+                async with self._target_client.stream("GET", url) as response:
+                    body = bytearray()
+                    content_length = response.headers.get("content-length")
+                    try:
+                        oversized = content_length is not None and int(content_length) > self.settings.max_response_bytes
+                    except ValueError:
+                        raise TargetUnavailable()
+                    if not oversized:
+                        async for chunk in response.aiter_raw():
+                            remaining = self.settings.max_response_bytes - len(body)
+                            if len(chunk) > remaining:
+                                body.extend(chunk[:remaining])
+                                break
+                            body.extend(chunk)
+                    return TargetObservation(
+                        status_code=response.status_code,
+                        headers=dict(response.headers),
+                        body=bytes(body),
+                    )
         except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
             raise TargetTimedOut() from exc
         except httpx.HTTPError as exc:
@@ -265,7 +281,7 @@ class ZapClient:
                     return
             else:
                 consecutive_idle_reads = 0
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.15)
         raise PassiveScanTimedOut()
 
     async def _fetch_alerts(self) -> list[Finding]:

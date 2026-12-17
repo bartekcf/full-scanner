@@ -1,15 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, asdict
 from typing import Any
 
 from app.config import EGRESS_PROXY_URL
 from app.cve import CveIntelligence
-from app.models import Finding
 from app.tls_metadata import collect_tls_metadata
-from app.zap import ScanOutcome, ZapClient
-from app.fingerprint_tools import run_bounded_http_fingerprint, run_projectdiscovery_httpx
+from app.zap import Finding, ScanOutcome, ZapClient
+from app.fingerprint_tools import run_projectdiscovery_httpx
 from app.technology import merge_observations, normalize_tool_observation
 
 logger = logging.getLogger(__name__)
@@ -40,9 +40,7 @@ async def run_audit(
     dns_addresses: list[str] | None = None,
     egress_proxy_url: str = EGRESS_PROXY_URL,
     enable_projectdiscovery_httpx: bool = False,
-    enable_bounded_http_fingerprint: bool = False,
     fingerprint_tool_timeout_seconds: int = 15,
-    max_response_bytes: int = 2_000_000,
 ) -> AuditOutcome:
     """Run the shared, low-impact audit pipeline; all external requests use approved proxies."""
     scan: ScanOutcome = await zap.scan(url, list(dns_addresses or []))
@@ -52,59 +50,47 @@ async def run_audit(
     tool_versions = dict(scan.tool_versions)
     errors: list[str] = []
     tool_checks: list[dict[str, str]] = []
-    tool_specs = (
-        ("projectdiscovery_httpx", "ProjectDiscovery httpx", enable_projectdiscovery_httpx, run_projectdiscovery_httpx, False),
-        ("bounded_http_fingerprint", "Bounded HTTP fingerprint", enable_bounded_http_fingerprint, run_bounded_http_fingerprint, True),
-    )
-    for source, label, enabled, runner, normalized in tool_specs:
-        if not enabled:
-            tool_checks.append(
-                {"check": source, "status": "disabled", "detail": "disabled_by_configuration"}
-            )
-            continue
+
+    async def _run_httpx():
         try:
-            if normalized:
-                tool_result = await runner(
-                    url, egress_proxy_url, fingerprint_tool_timeout_seconds, max_response_bytes
-                )
-            else:
-                tool_result = await runner(url, egress_proxy_url, fingerprint_tool_timeout_seconds)
+            return await run_projectdiscovery_httpx(url, egress_proxy_url, fingerprint_tool_timeout_seconds)
         except Exception as exc:
-            logger.warning("Fingerprint tool %s failed (%s)", source, type(exc).__name__)
-            tool_result = None
-            tool_error = "tool_failed"
-        else:
-            tool_error = tool_result.error
-        raw_tools[source] = asdict(tool_result) if tool_result is not None else {"error": tool_error}
+            logger.warning("Fingerprint tool projectdiscovery_httpx failed (%s)", type(exc).__name__)
+            return None
+
+    if enable_projectdiscovery_httpx:
+        tool_result, tls_metadata = await asyncio.gather(
+            _run_httpx(),
+            collect_tls_metadata(url, egress_proxy_url, timeout_seconds=8.0),
+        )
+        tool_error = tool_result.error if tool_result is not None else "tool_failed"
+        raw_tools["projectdiscovery_httpx"] = asdict(tool_result) if tool_result is not None else {"error": tool_error}
         if tool_result is not None:
-            tool_versions[label] = tool_result.tool_version
+            tool_versions["ProjectDiscovery httpx"] = tool_result.tool_version
         if tool_result is None or tool_error:
             safe_error = tool_error if tool_error in {
                 "proxy_required", "tool_unavailable", "tool_timeout", "tool_output_too_large",
                 "response_size_limit", "content_encoding_unsupported", "tool_failed"
             } else "tool_failed"
-            errors.append(f"{source}_{safe_error}")
-            if tool_result is not None and tool_result.normalized:
-                observations.extend(tool_result.observations)
-            tool_checks.append({"check": source, "status": "partial", "detail": safe_error})
-            continue
-        if tool_result.normalized:
-            observations.extend(tool_result.observations)
+            errors.append(f"projectdiscovery_httpx_{safe_error}")
+            tool_checks.append({"check": "projectdiscovery_httpx", "status": "partial", "detail": safe_error})
         else:
             for item in tool_result.observations:
-                technology = normalize_tool_observation(item, source)
+                technology = normalize_tool_observation(item, "projectdiscovery_httpx")
                 if technology is not None:
                     observations.append(technology)
-        tool_checks.append(
-            {
-                "check": source,
+            tool_checks.append({
+                "check": "projectdiscovery_httpx",
                 "status": "completed",
                 "detail": f"one bounded target request through egress proxy; {len(tool_result.observations)} observations",
-            }
+            })
+    else:
+        tool_checks.append(
+            {"check": "projectdiscovery_httpx", "status": "disabled", "detail": "disabled_by_configuration"}
         )
+        tls_metadata = await collect_tls_metadata(url, egress_proxy_url, timeout_seconds=8.0)
 
     technologies = merge_observations(observations)
-    tls_metadata = await collect_tls_metadata(url, egress_proxy_url, timeout_seconds=8.0)
     try:
         cve_result = await cve_intelligence.correlate(technologies)
         cve_errors = list(cve_result.errors)

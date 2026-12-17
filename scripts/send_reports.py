@@ -116,7 +116,7 @@ def body(report, signature, generic=False):
                        'której mogą dotyczyć znane podatności.')
     return ('Dzień dobry,\n\n'
             'w ramach prac nad narzędziem do analizy bezpieczeństwa przeprowadziliśmy '
-            'pasywne skanowanie publicznie dostępnych stron polskich urzędów.\n\n'
+            'pasywne skanowanie publicznie dostępnych stron internetowych.\n\n'
             f'{observation} Dlatego w załączeniu przesyłam krótki raport z najważniejszymi ustaleniami i zaleceniami. '
             'Proszę o przekazanie go osobie lub firmie odpowiedzialnej za utrzymanie strony.\n\n'
             'W razie pytań dotyczących raportu pozostajemy do Państwa dyspozycji.\n\n'

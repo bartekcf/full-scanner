@@ -477,6 +477,7 @@ class CveIntelligence:
             if self.cache_path != ":memory:":
                 path.parent.mkdir(parents=True, exist_ok=True)
             self._db = sqlite3.connect(self.cache_path)
+            self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute(
                 "CREATE TABLE IF NOT EXISTS json_cache (cache_key TEXT PRIMARY KEY, updated_at REAL NOT NULL, payload TEXT NOT NULL)"
             )
@@ -732,7 +733,9 @@ class CveIntelligence:
             if len(cpe.split(":")) == 13:
                 nvd_candidates[cpe] = technology
 
-        for cpe, technology in nvd_candidates.items():
+        async def fetch_nvd(cpe: str, technology: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+            local_records: list[dict[str, Any]] = []
+            local_errors: list[str] = []
             payload, stale = await self._get_json(
                 f"nvd:{cpe}",
                 NVD_CVE_URL,
@@ -740,14 +743,14 @@ class CveIntelligence:
                 nvd=True,
             )
             if stale:
-                errors.append("nvd_stale_cache")
+                local_errors.append("nvd_stale_cache")
             if payload is None:
-                errors.append("nvd_unavailable")
-                continue
+                local_errors.append("nvd_unavailable")
+                return local_records, local_errors
             vulnerabilities = payload.get("vulnerabilities", [])
             if not isinstance(vulnerabilities, list):
-                errors.append("nvd_invalid_response")
-                continue
+                local_errors.append("nvd_invalid_response")
+                return local_records, local_errors
             fields = cpe.split(":")
             vendor, product, version = fields[3], fields[4], fields[5]
             for wrapper in vulnerabilities:
@@ -800,7 +803,7 @@ class CveIntelligence:
                         ):
                             vendor_advisories.append(reference["url"])
                 source_updated = cve.get("lastModified")
-                add_record(
+                local_records.append(
                     {
                         "cve_id": cve_id,
                         "advisory_ids": [],
@@ -827,246 +830,262 @@ class CveIntelligence:
                         "backport_note": "Remote fingerprints cannot establish the installed distribution build or backported fixes.",
                     }
                 )
+            return local_records, local_errors
 
-        for technology in technologies:
+        async def fetch_package(technology: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+            local_records: list[dict[str, Any]] = []
+            local_errors: list[str] = []
             version = technology.get("version")
             if not isinstance(version, str) or technology.get("version_conflict"):
-                continue
+                return local_records, local_errors
             version_status = technology.get("version_status")
             sources = technology.get("sources", [])
             corroborated_fingerprint = version_status == "fingerprinted" and isinstance(sources, list) and len(set(sources)) >= 2
             if version_status not in {"declared", "verified"} and not corroborated_fingerprint:
-                continue
+                return local_records, local_errors
             try:
                 compare_versions(version, version)
             except ValueError:
-                continue
+                return local_records, local_errors
             package_info = _OSV_PACKAGES.get(str(technology.get("name", "")).lower())
             if package_info is None:
-                continue
+                return local_records, local_errors
             ecosystem, package_name, github_ecosystem = package_info
-            package_version = {
-                "ecosystem": ecosystem,
-                "name": package_name,
-            }
-            page_token: str | None = None
-            osv_vulnerabilities: list[dict[str, Any]] = []
-            for page in range(5):
-                cache_part = page_token or "first"
-                osv_payload, osv_stale = await self._get_json(
-                    f"osv:{ecosystem}:{package_name}@{version}:{cache_part}",
-                    OSV_QUERY_URL,
-                    json_body={
-                        "package": package_version,
-                        "version": version,
-                        **({"page_token": page_token} if page_token else {}),
-                    },
-                )
-                if osv_stale:
-                    errors.append("osv_stale_cache")
-                if osv_payload is None:
-                    errors.append("osv_unavailable")
-                    break
-                page_vulns = osv_payload.get("vulns", [])
-                if not isinstance(page_vulns, list):
-                    errors.append("osv_invalid_response")
-                    break
-                osv_vulnerabilities.extend(item for item in page_vulns if isinstance(item, dict))
-                page_token = osv_payload.get("next_page_token")
-                if not isinstance(page_token, str) or not page_token:
-                    page_token = None
-                    break
-                if page == 4:
-                    errors.append("osv_pagination_limited")
+            package_version = {"ecosystem": ecosystem, "name": package_name}
 
-            for vulnerability in osv_vulnerabilities:
-                if _osv_version_match(
-                    vulnerability,
-                    ecosystem=ecosystem,
-                    package_name=package_name,
-                    version=version,
-                ) is not True:
-                    continue
-                osv_id = vulnerability.get("id")
-                aliases = vulnerability.get("aliases", [])
-                identifiers = [
-                    item for item in [osv_id, *(aliases if isinstance(aliases, list) else [])]
-                    if isinstance(item, str) and item and len(item) <= 80
-                ]
-                cve_id = next((item for item in identifiers if re.fullmatch(r"CVE-\d{4}-\d{4,}", item)), None)
-                advisory_ids = [item for item in identifiers if item != cve_id]
-                references = _advisory_references(vulnerability.get("references", []))
-                vendor_advisories = []
-                for reference in vulnerability.get("references", []):
-                    if (
-                        isinstance(reference, dict)
-                        and reference.get("type") == "ADVISORY"
-                        and isinstance(reference.get("url"), str)
-                        and reference["url"].startswith(("https://", "http://"))
-                    ):
-                        vendor_advisories.append(reference["url"])
-                affected_range = "OSV affected version"
-                for affected in vulnerability.get("affected", []):
-                    package = affected.get("package", {}) if isinstance(affected, dict) else {}
-                    if not isinstance(package, dict) or package.get("ecosystem") != ecosystem or package.get("name") != package_name:
-                        continue
-                    ranges = affected.get("ranges", [])
-                    if isinstance(ranges, list):
-                        for version_range in ranges:
-                            if not isinstance(version_range, dict):
-                                continue
-                            events = version_range.get("events", [])
-                            if isinstance(events, list):
-                                event_text = ", ".join(
-                                    f"{key} {value}"
-                                    for event in events
-                                    if isinstance(event, dict)
-                                    for key, value in event.items()
-                                )
-                                if event_text:
-                                    affected_range = event_text[:512]
-                                    break
-                    if affected_range != "OSV affected version":
-                        break
-                recommended_version = next(
-                    (
-                        fixed
-                        for fixed in _fixed_versions(vulnerability, ecosystem, package_name)
-                        if compare_versions(fixed, version) > 0
-                    ),
-                    None,
-                )
-                source_updated = vulnerability.get("modified")
-                confidence = "low" if corroborated_fingerprint else "medium"
-                add_record(
-                    {
-                        "cve_id": cve_id,
-                        "advisory_ids": advisory_ids,
-                        "product": technology.get("name", package_name),
-                        "detected_version": version,
-                        "match_status": "potentially_affected",
-                        "cvss_score": None,
-                        "cvss_version": None,
-                        "severity": None,
-                        "epss": None,
-                        "epss_date": None,
-                        "cisa_kev": None,
-                        "description": str(vulnerability.get("summary") or vulnerability.get("details") or "")[:2000],
-                        "affected_range": affected_range,
-                        "recommended_version": recommended_version,
-                        "confidence": confidence,
-                        "sources": ["OSV"],
-                        "references": references,
-                        "vendor_advisories": list(dict.fromkeys(vendor_advisories)),
-                        "source_updated_at": source_updated,
-                        "source_update_dates": {"OSV": source_updated} if source_updated else {},
-                        "technology_name": technology.get("name", package_name),
-                        "backport_status": "unknown",
-                        "backport_note": "Public package fingerprint does not establish the deployed build or vendor backports.",
-                    }
-                )
-
-            github_payload, github_stale = await self._get_json(
-                f"github_advisory:{github_ecosystem}:{package_name}@{version}",
-                GITHUB_ADVISORIES_URL,
-                {
-                    "ecosystem": github_ecosystem,
-                    "affects": f"{package_name}@{version}",
-                    "type": "reviewed",
-                    "per_page": "100",
-                },
-                github=True,
-            )
-            if github_stale:
-                errors.append("github_advisory_stale_cache")
-            if github_payload is None:
-                errors.append("github_advisory_unavailable")
-                continue
-            advisories = github_payload.get("items", [])
-            if not isinstance(advisories, list):
-                errors.append("github_advisory_invalid_response")
-                continue
-            for advisory in advisories:
-                if not isinstance(advisory, dict):
-                    continue
-                vulnerabilities = advisory.get("vulnerabilities", [])
-                if not isinstance(vulnerabilities, list):
-                    continue
-                for affected in vulnerabilities:
-                    if not isinstance(affected, dict):
-                        continue
-                    package = affected.get("package")
-                    if (
-                        not isinstance(package, dict)
-                        or package.get("ecosystem") != github_ecosystem
-                        or package.get("name") != package_name
-                    ):
-                        continue
-                    vulnerable_range = affected.get("vulnerable_version_range")
-                    if not isinstance(vulnerable_range, str):
-                        continue
-                    range_match = _github_range_match(version, vulnerable_range)
-                    if range_match is False:
-                        continue
-                    ghsa_id = advisory.get("ghsa_id")
-                    cve_id = advisory.get("cve_id")
-                    if not isinstance(cve_id, str) or not re.fullmatch(r"CVE-\d{4}-\d{4,}", cve_id):
-                        cve_id = None
-                    if not isinstance(ghsa_id, str) or not re.fullmatch(
-                        r"GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}", ghsa_id, re.I
-                    ):
-                        ghsa_id = None
-                    if cve_id is None and ghsa_id is None:
-                        continue
-                    patched = affected.get("first_patched_version")
-                    cvss = advisory.get("cvss_severities", {})
-                    if not isinstance(cvss, dict):
-                        cvss = {}
-                    cvss_score = None
-                    cvss_version = None
-                    for key, version_label in (("cvss_v4", "4.0"), ("cvss_v3", "3.1")):
-                        metric = cvss.get(key)
-                        if isinstance(metric, dict):
-                            try:
-                                cvss_score = float(metric["score"])
-                                cvss_version = version_label
-                                break
-                            except (KeyError, TypeError, ValueError):
-                                pass
-                    refs = _advisory_references(
-                        [*advisory.get("references", []), advisory.get("html_url"), advisory.get("url")]
-                        if isinstance(advisory.get("references", []), list)
-                        else [advisory.get("html_url"), advisory.get("url")]
+            async def fetch_osv() -> None:
+                page_token: str | None = None
+                osv_vulnerabilities: list[dict[str, Any]] = []
+                for page in range(5):
+                    cache_part = page_token or "first"
+                    osv_payload, osv_stale = await self._get_json(
+                        f"osv:{ecosystem}:{package_name}@{version}:{cache_part}",
+                        OSV_QUERY_URL,
+                        json_body={
+                            "package": package_version,
+                            "version": version,
+                            **({"page_token": page_token} if page_token else {}),
+                        },
                     )
-                    update = advisory.get("updated_at")
-                    advisory_ids = [ghsa_id] if ghsa_id else []
-                    add_record(
+                    if osv_stale:
+                        local_errors.append("osv_stale_cache")
+                    if osv_payload is None:
+                        local_errors.append("osv_unavailable")
+                        break
+                    page_vulns = osv_payload.get("vulns", [])
+                    if not isinstance(page_vulns, list):
+                        local_errors.append("osv_invalid_response")
+                        break
+                    osv_vulnerabilities.extend(item for item in page_vulns if isinstance(item, dict))
+                    page_token = osv_payload.get("next_page_token")
+                    if not isinstance(page_token, str) or not page_token:
+                        page_token = None
+                        break
+                    if page == 4:
+                        local_errors.append("osv_pagination_limited")
+
+                for vulnerability in osv_vulnerabilities:
+                    if _osv_version_match(
+                        vulnerability,
+                        ecosystem=ecosystem,
+                        package_name=package_name,
+                        version=version,
+                    ) is not True:
+                        continue
+                    osv_id = vulnerability.get("id")
+                    aliases = vulnerability.get("aliases", [])
+                    identifiers = [
+                        item for item in [osv_id, *(aliases if isinstance(aliases, list) else [])]
+                        if isinstance(item, str) and item and len(item) <= 80
+                    ]
+                    cve_id = next((item for item in identifiers if re.fullmatch(r"CVE-\d{4}-\d{4,}", item)), None)
+                    advisory_ids = [item for item in identifiers if item != cve_id]
+                    references = _advisory_references(vulnerability.get("references", []))
+                    vendor_advisories = []
+                    for reference in vulnerability.get("references", []):
+                        if (
+                            isinstance(reference, dict)
+                            and reference.get("type") == "ADVISORY"
+                            and isinstance(reference.get("url"), str)
+                            and reference["url"].startswith(("https://", "http://"))
+                        ):
+                            vendor_advisories.append(reference["url"])
+                    affected_range = "OSV affected version"
+                    for affected in vulnerability.get("affected", []):
+                        package = affected.get("package", {}) if isinstance(affected, dict) else {}
+                        if not isinstance(package, dict) or package.get("ecosystem") != ecosystem or package.get("name") != package_name:
+                            continue
+                        ranges = affected.get("ranges", [])
+                        if isinstance(ranges, list):
+                            for version_range in ranges:
+                                if not isinstance(version_range, dict):
+                                    continue
+                                events = version_range.get("events", [])
+                                if isinstance(events, list):
+                                    event_text = ", ".join(
+                                        f"{key} {value}"
+                                        for event in events
+                                        if isinstance(event, dict)
+                                        for key, value in event.items()
+                                    )
+                                    if event_text:
+                                        affected_range = event_text[:512]
+                                        break
+                        if affected_range != "OSV affected version":
+                            break
+                    recommended_version = next(
+                        (
+                            fixed
+                            for fixed in _fixed_versions(vulnerability, ecosystem, package_name)
+                            if compare_versions(fixed, version) > 0
+                        ),
+                        None,
+                    )
+                    source_updated = vulnerability.get("modified")
+                    confidence = "low" if corroborated_fingerprint else "medium"
+                    local_records.append(
                         {
                             "cve_id": cve_id,
                             "advisory_ids": advisory_ids,
                             "product": technology.get("name", package_name),
                             "detected_version": version,
-                            "match_status": "potentially_affected" if range_match is True else "insufficient_evidence",
-                            "cvss_score": cvss_score,
-                            "cvss_version": cvss_version,
-                            "severity": advisory.get("severity"),
+                            "match_status": "potentially_affected",
+                            "cvss_score": None,
+                            "cvss_version": None,
+                            "severity": None,
                             "epss": None,
                             "epss_date": None,
                             "cisa_kev": None,
-                            "description": str(advisory.get("summary") or advisory.get("description") or "")[:2000],
-                            "affected_range": vulnerable_range,
-                            "recommended_version": patched if isinstance(patched, str) else None,
-                            "confidence": "medium" if range_match is True and not corroborated_fingerprint else "low",
-                            "sources": ["GitHub Security Advisories"],
-                            "references": refs,
-                            "vendor_advisories": refs,
-                            "source_updated_at": update,
-                            "source_update_dates": {"GitHub Security Advisories": update} if update else {},
+                            "description": str(vulnerability.get("summary") or vulnerability.get("details") or "")[:2000],
+                            "affected_range": affected_range,
+                            "recommended_version": recommended_version,
+                            "confidence": confidence,
+                            "sources": ["OSV"],
+                            "references": references,
+                            "vendor_advisories": list(dict.fromkeys(vendor_advisories)),
+                            "source_updated_at": source_updated,
+                            "source_update_dates": {"OSV": source_updated} if source_updated else {},
                             "technology_name": technology.get("name", package_name),
                             "backport_status": "unknown",
                             "backport_note": "Public package fingerprint does not establish the deployed build or vendor backports.",
                         }
                     )
+
+            async def fetch_github() -> None:
+                github_payload, github_stale = await self._get_json(
+                    f"github_advisory:{github_ecosystem}:{package_name}@{version}",
+                    GITHUB_ADVISORIES_URL,
+                    {
+                        "ecosystem": github_ecosystem,
+                        "affects": f"{package_name}@{version}",
+                        "type": "reviewed",
+                        "per_page": "100",
+                    },
+                    github=True,
+                )
+                if github_stale:
+                    local_errors.append("github_advisory_stale_cache")
+                if github_payload is None:
+                    local_errors.append("github_advisory_unavailable")
+                    return
+                advisories = github_payload.get("items", [])
+                if not isinstance(advisories, list):
+                    local_errors.append("github_advisory_invalid_response")
+                    return
+                for advisory in advisories:
+                    if not isinstance(advisory, dict):
+                        continue
+                    vulnerabilities = advisory.get("vulnerabilities", [])
+                    if not isinstance(vulnerabilities, list):
+                        continue
+                    for affected in vulnerabilities:
+                        if not isinstance(affected, dict):
+                            continue
+                        package = affected.get("package")
+                        if (
+                            not isinstance(package, dict)
+                            or package.get("ecosystem") != github_ecosystem
+                            or package.get("name") != package_name
+                        ):
+                            continue
+                        vulnerable_range = affected.get("vulnerable_version_range")
+                        if not isinstance(vulnerable_range, str):
+                            continue
+                        range_match = _github_range_match(version, vulnerable_range)
+                        if range_match is False:
+                            continue
+                        ghsa_id = advisory.get("ghsa_id")
+                        cve_id = advisory.get("cve_id")
+                        if not isinstance(cve_id, str) or not re.fullmatch(r"CVE-\d{4}-\d{4,}", cve_id):
+                            cve_id = None
+                        if not isinstance(ghsa_id, str) or not re.fullmatch(
+                            r"GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}", ghsa_id, re.I
+                        ):
+                            ghsa_id = None
+                        if cve_id is None and ghsa_id is None:
+                            continue
+                        patched = affected.get("first_patched_version")
+                        cvss = advisory.get("cvss_severities", {})
+                        if not isinstance(cvss, dict):
+                            cvss = {}
+                        cvss_score = None
+                        cvss_version = None
+                        for key, version_label in (("cvss_v4", "4.0"), ("cvss_v3", "3.1")):
+                            metric = cvss.get(key)
+                            if isinstance(metric, dict):
+                                try:
+                                    cvss_score = float(metric["score"])
+                                    cvss_version = version_label
+                                    break
+                                except (KeyError, TypeError, ValueError):
+                                    pass
+                        refs = _advisory_references(
+                            [*advisory.get("references", []), advisory.get("html_url"), advisory.get("url")]
+                            if isinstance(advisory.get("references", []), list)
+                            else [advisory.get("html_url"), advisory.get("url")]
+                        )
+                        update = advisory.get("updated_at")
+                        advisory_ids = [ghsa_id] if ghsa_id else []
+                        local_records.append(
+                            {
+                                "cve_id": cve_id,
+                                "advisory_ids": advisory_ids,
+                                "product": technology.get("name", package_name),
+                                "detected_version": version,
+                                "match_status": "potentially_affected" if range_match is True else "insufficient_evidence",
+                                "cvss_score": cvss_score,
+                                "cvss_version": cvss_version,
+                                "severity": advisory.get("severity"),
+                                "epss": None,
+                                "epss_date": None,
+                                "cisa_kev": None,
+                                "description": str(advisory.get("summary") or advisory.get("description") or "")[:2000],
+                                "affected_range": vulnerable_range,
+                                "recommended_version": patched if isinstance(patched, str) else None,
+                                "confidence": "medium" if range_match is True and not corroborated_fingerprint else "low",
+                                "sources": ["GitHub Security Advisories"],
+                                "references": refs,
+                                "vendor_advisories": refs,
+                                "source_updated_at": update,
+                                "source_update_dates": {"GitHub Security Advisories": update} if update else {},
+                                "technology_name": technology.get("name", package_name),
+                                "backport_status": "unknown",
+                                "backport_note": "Public package fingerprint does not establish the deployed build or vendor backports.",
+                            }
+                        )
+
+            await asyncio.gather(fetch_osv(), fetch_github())
+            return local_records, local_errors
+
+        phase1_tasks = [
+            *(fetch_nvd(cpe, technology) for cpe, technology in nvd_candidates.items()),
+            *(fetch_package(technology) for technology in technologies),
+        ]
+        if phase1_tasks:
+            for local_records, local_errors in await asyncio.gather(*phase1_tasks):
+                errors.extend(local_errors)
+                for record in local_records:
+                    add_record(record)
 
         cves.sort(key=lambda record: (
             str(record.get("cve_id") or ""),
@@ -1082,24 +1101,25 @@ class CveIntelligence:
         )
         kev_payload: dict[str, Any] | None = None
         kev_ids: set[str] = set()
-        if cve_ids:
+        epss_values: dict[str, tuple[float, str | None]] = {}
+
+        async def fetch_kev() -> None:
+            nonlocal kev_payload, kev_ids
             kev_payload, kev_stale = await self._get_json("cisa:kev", CISA_KEV_URL, ttl=_CACHE_TTL_SECONDS)
             if kev_stale:
                 errors.append("cisa_kev_stale_cache")
             if kev_payload is None:
                 errors.append("cisa_kev_unavailable")
-            else:
-                entries = kev_payload.get("vulnerabilities", [])
-                if isinstance(entries, list):
-                    kev_ids = {
-                        str(item.get("cveID"))
-                        for item in entries
-                        if isinstance(item, dict) and item.get("cveID")
-                    }
+                return
+            entries = kev_payload.get("vulnerabilities", [])
+            if isinstance(entries, list):
+                kev_ids = {
+                    str(item.get("cveID"))
+                    for item in entries
+                    if isinstance(item, dict) and item.get("cveID")
+                }
 
-        epss_values: dict[str, tuple[float, str | None]] = {}
-        for offset in range(0, len(cve_ids), 100):
-            batch_ids = cve_ids[offset : offset + 100]
+        async def fetch_epss_batch(batch_ids: list[str]) -> None:
             epss_payload, epss_stale = await self._get_json(
                 "first:epss:" + ",".join(batch_ids),
                 EPSS_URL,
@@ -1110,7 +1130,7 @@ class CveIntelligence:
                 errors.append("epss_stale_cache")
             if epss_payload is None:
                 errors.append("epss_unavailable")
-                continue
+                return
             entries = epss_payload.get("data", [])
             if isinstance(entries, list):
                 for item in entries:
@@ -1121,6 +1141,13 @@ class CveIntelligence:
                     except (KeyError, TypeError, ValueError):
                         continue
                     epss_values[str(item["cve"])] = (score, str(item["date"]) if item.get("date") else None)
+
+        if cve_ids:
+            epss_batches = [cve_ids[offset : offset + 100] for offset in range(0, len(cve_ids), 100)]
+            await asyncio.gather(
+                fetch_kev(),
+                *(fetch_epss_batch(batch_ids) for batch_ids in epss_batches),
+            )
 
         for record in cves:
             cve_id = record.get("cve_id")
